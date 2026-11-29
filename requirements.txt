@@ -5,7 +5,9 @@ numpy
 pandas
 hdbscan
 umap-learn
-flask 
+flask
+google-genai>=1.0.0
+
 
 
 
