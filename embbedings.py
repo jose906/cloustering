@@ -4,7 +4,7 @@ import mysql.connector
 from google import genai
 from google.genai.types import EmbedContentConfig
 
-TIEMPO_MAX = 25        # segundos máximos por llamada
+       # segundos máximos por llamada
 
 # 1. Modelo de embeddings (Vertex AI, no se carga nada en memoria)
 model_name = "gemini-embedding-001"
@@ -94,12 +94,14 @@ def data_to_insert(embeddings,texts,tweet_ids):
 
 def get_tweets():
     sql = """
-          SELECT t.tweetid, t.text
+        SELECT t.tweetid, t.text
         FROM Tweets t
-        LEFT JOIN tweet_embeddings e
-            ON t.tweetid = e.tweetid
-        WHERE (e.tweetid IS NULL OR e.model_name <> %s)
-          AND t.created >= NOW() - INTERVAL 30 DAY
+        WHERE t.created >= NOW() - INTERVAL 30 DAY
+          AND NOT EXISTS (
+              SELECT 1 FROM tweet_embeddings e
+              WHERE e.tweetid = t.tweetid
+                AND e.model_name = %s
+          )
         ORDER BY t.created DESC
         LIMIT %s
     """
