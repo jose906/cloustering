@@ -2,8 +2,12 @@ import json
 import re
 import unicodedata
 from contextlib import closing
+import os
 
 import numpy as np
+
+
+MODEL_NAME = "gemini-embedding-001"
 
 URL_REGEX = re.compile(r"https?://\S+|www\.\S+")
 
@@ -28,13 +32,13 @@ VERBO_AFIRMACION = re.compile(
 PALABRAS_COMUNES = frozenset(
     "a al ante con de del el en entre la las lo los o para por se su un una y e".split()
 )
-SIMILITUD_TOPICOS_DUPLICADOS = 0.97
+SIMILITUD_TOPICOS_DUPLICADOS = 0.85      # antes 0.97 (espacio sin centrar); p90 entre tópicos = 0.746
 REFERENCIAS_POR_TOPIC = 150
 CANDIDATOS_REFERENCIAS = 600
-MIN_REFERENCIAS_TOPIC = 10
-UMBRAL_REFERENCIA = 0.81
+MIN_REFERENCIAS_TOPIC = 5                # antes 10: tras la limpieza hay muchos tópicos chicos
+UMBRAL_REFERENCIA = 0.58                 # antes 0.81; 3.ª mejor: propio p10=0.523, vecino p90=0.608
 MIN_COINCIDENCIAS_REFERENCIA = 3
-UMBRAL_PROMEDIO_TOP5 = 0.82
+UMBRAL_PROMEDIO_TOP5 = 0.60              # antes 0.82; propio p10=0.536, vecino p90=0.615
 SIMILITUD_MAX_ENTRE_REFERENCIAS = 0.98
 TOPIC_PRINCIPAL_SQL = """
     NOT EXISTS (
@@ -42,6 +46,26 @@ TOPIC_PRINCIPAL_SQL = """
         WHERE anterior.tweetid = tt.tweetid AND anterior.id < tt.id
     )
 """
+
+_MEDIA = None
+
+
+
+def centrar(vectores):
+    """Quita la dirección común a todos los tweets y normaliza.
+    Acepta un vector o una matriz (una fila por vector)."""
+    global _MEDIA
+    if _MEDIA is None:
+        ruta = os.path.join(os.path.dirname(os.path.abspath(__file__)), "media_embeddings.json")
+        with open(ruta) as f:
+            _MEDIA = np.asarray(json.load(f)["media"], dtype=np.float32)
+    X = np.asarray(vectores, dtype=np.float32)
+    un_vector = X.ndim == 1
+    X = np.atleast_2d(X)
+    X = X / np.clip(np.linalg.norm(X, axis=1, keepdims=True), 1e-12, None)
+    X = X - _MEDIA
+    X = X / np.clip(np.linalg.norm(X, axis=1, keepdims=True), 1e-12, None)
+    return X[0] if un_vector else X
 
 
 def vector_referencia(embedding):
@@ -81,14 +105,16 @@ def cargar_referencias_topics(abrir_conexion, topic_ids, topics):
                        ) AS rn
                 FROM topic_tweets tt
                 JOIN Tweets t ON t.tweetid = tt.tweetid
-                JOIN tweet_embeddings e ON e.tweetid = tt.tweetid
+                JOIN tweet_embeddings e
+                    ON e.tweetid = tt.tweetid
+                   AND e.model_name = %s
                 WHERE tt.topic_id IN ({placeholders})
                   AND t.text IS NOT NULL
                   AND {TOPIC_PRINCIPAL_SQL}
             ) AS ranking
             WHERE rn <= %s
             """,
-            (*ids, CANDIDATOS_REFERENCIAS),
+            (MODEL_NAME, *ids, CANDIDATOS_REFERENCIAS),
         )
         filas = cursor.fetchall()
 
@@ -97,7 +123,7 @@ def cargar_referencias_topics(abrir_conexion, topic_ids, topics):
         topic_id = int(fila["topic_id"])
         centroide = centroides[topic_id]
         try:
-            vector = vector_referencia(json.loads(fila["embedding_vector"]))
+            vector = vector_referencia(centrar(json.loads(fila["embedding_vector"])))
         except (TypeError, ValueError):
             continue
         if vector is None or vector.shape != centroide.shape:

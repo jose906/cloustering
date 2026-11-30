@@ -12,33 +12,37 @@ from datetime import datetime
 
 
 
-   
 
-UMBRAL = 0.80
-UMBRAL_NUEVO_TOPIC = 0.80
-# Valores iniciales para calibrar con eventos etiquetados.
+
+
+
+MODEL_NAME = "gemini-embedding-001"
+EMB_DIM = 768   
+
+# Umbrales en el espacio CENTRADO (calibrados 29-11-2026 con reconstruir.py)
+UMBRAL = 0.40                    # solo se usa en diagnosticar_fusiones
+UMBRAL_NUEVO_TOPIC = 0.75        # cluster nuevo vs tópico existente; p90 entre tópicos = 0.746
 UMBRAL_TWEET_CLUSTER = 0.75
-MARGEN_TOPIC = 0.03
+MARGEN_TOPIC = 0.05              # antes 0.03; las similitudes ahora están más repartidas
 APOYO_MINIMO_FUSION = 0.70
 
-MIN_TWEETS_CLUSTER = 38
-MIN_TEXTOS_UNICOS_CLUSTER = 28
-SIMILITUD_MINIMA_MIEMBRO = 0.69
+MIN_TWEETS_CLUSTER = 38          # se reemplaza en la siguiente parte del 2.2
+MIN_TEXTOS_UNICOS_CLUSTER = 28   # se reemplaza en la siguiente parte del 2.2
+SIMILITUD_MINIMA_MIEMBRO = 0.55  # antes 0.69 (provisional, se revisa en la siguiente parte)
 VENTANAS_DIAS = (14, 30)
 
-UMBRAL_CANDIDATO = 0.65
-CANDIDATOS_POR_TWEET = 2
-MARGEN_REFERENCIAS = 0.03
+UMBRAL_CANDIDATO = 0.60          # validado en 2.2-1b: precisión 30/45 (67%), asigna 14%
+CANDIDATOS_POR_TWEET = 5         # antes 2: el centroide falla ~13%, las referencias corrigen
+MARGEN_REFERENCIAS = 0.05        # antes 0.03; empate si los dos mejores difieren menos que esto
 
 MAX_TOPICS_PER_TWEET = max(1, int(os.getenv("MAX_TOPICS_PER_TWEET", "3")))
-SECONDARY_TOPIC_THRESHOLD = float(os.getenv("SECONDARY_TOPIC_THRESHOLD", "0.84"))
+SECONDARY_TOPIC_THRESHOLD = float(os.getenv("SECONDARY_TOPIC_THRESHOLD", "0.65"))  # antes 0.84
 
 # Criterios conservadores de creación
-UMBRAL_NOVEDAD_CENTROIDE = 0.78
+UMBRAL_NOVEDAD_CENTROIDE = 0.75  # antes 0.78
 MAX_FRACCION_COINCIDENCIAS_EXISTENTES = 0.10
 
-
-# Estabilidad de los centroides existentes
+# Estabilidad de los centroides existentes (se revisa en el paso 2.3)
 PESO_CENTROIDE_NUEVO = 0.20
 SIMILITUD_MINIMA_ACTUALIZACION = 0.97
 MIN_EMBEDDINGS_RECALCULO = 10
@@ -52,6 +56,15 @@ DB_CONFIG = {
     "charset": "utf8mb4",
     "port": "3306",
 }
+DB_CONFIG = {
+    
+    "user": "admin",
+    "password": "Admin123!",
+    "database": "Analisis",
+    "host" : "34.69.57.221",
+    "charset": "utf8mb4",
+    "port": "3306",
+}
 
 
 TOPICS_ESPECIALES = [
@@ -61,7 +74,8 @@ TOPICS_ESPECIALES = [
     "__EPAPER__",
     "__PROMOCION__",
     "__PROGRAMACION__",
-    "__RESUMEN__"
+    "__RESUMEN__",
+    "__FORMATO__",
 ]
 
 def get_db_connection():
@@ -85,6 +99,7 @@ def get_topic_embeddings():
         JOIN topics t
             ON t.topic_id = te.topic_id
         WHERE t.topic_name NOT IN ({placeholders})
+        AND t.active = 1
         ORDER BY te.topic_id
     """
 
@@ -95,14 +110,25 @@ def get_topic_embeddings():
     connection.close()
 
     topics = []
+    ignorados = 0
 
     for row in results:
+        embedding = json.loads(row["embedding_vector"])
+
+        # Centroides del modelo viejo (384 dims) no son comparables
+        if len(embedding) != EMB_DIM:
+            ignorados += 1
+            continue
+
         topics.append({
             "topic_id": row["topic_id"],
-            "embedding": json.loads(row["embedding_vector"]),
+            "embedding": embedding,
             "topic_name": row["topic_name"],
             "active": row["active"],
         })
+
+    if ignorados:
+        print(f"Centroides ignorados por dimensión distinta: {ignorados}")
 
     return topics
 
@@ -119,14 +145,15 @@ def get_tweet_embedding(dias=VENTANAS_DIAS[0]):
         FROM Tweets t
         JOIN tweet_embeddings e
             ON t.tweetid = e.tweetid
+           AND e.model_name = %s
         LEFT JOIN topic_tweets tt
             ON t.tweetid = tt.tweetid
         WHERE tt.tweetid IS NULL
           AND t.created >= NOW() - INTERVAL %s DAY
-        ORDER BY t.created, t.tweetid, e.id_embedding
+        ORDER BY t.created, t.tweetid
     """
 
-    cursor.execute(query, (dias,))
+    cursor.execute(query, (MODEL_NAME, dias))
     results = cursor.fetchall()
 
     cursor.close()
@@ -137,8 +164,8 @@ def get_tweet_embedding(dias=VENTANAS_DIAS[0]):
     for row in results:
         tweets.append({
             "tweetid": row["tweetid"],
-             "text": row["text"],
-            "embedding": json.loads(row["embedding_vector"])
+            "text": row["text"],
+            "embedding": helper.centrar(json.loads(row["embedding_vector"])).tolist()
         })
 
     return tweets
@@ -226,19 +253,21 @@ def recalcular_centroide_topic(topic_id, simular=False):
             dtype=np.float64
         )
 
-        norma_anterior = np.linalg.norm(
-            centroide_anterior
-        )
+        # Centroide del modelo viejo: se reemplaza sin mezclar
+        centroide_viejo = centroide_anterior.shape[0] != EMB_DIM
 
-        if (
-            not np.isfinite(centroide_anterior).all()
-            or norma_anterior <= 0
-        ):
-            return False
+        if not centroide_viejo:
+            norma_anterior = np.linalg.norm(centroide_anterior)
 
-        centroide_anterior /= norma_anterior
+            if (
+                not np.isfinite(centroide_anterior).all()
+                or norma_anterior <= 0
+            ):
+                return False
 
-        # 2. Obtener los embeddings existentes
+            centroide_anterior /= norma_anterior
+
+        # 2. Obtener los embeddings existentes (solo modelo nuevo)
         cursor.execute(
             f"""
             SELECT
@@ -250,10 +279,11 @@ def recalcular_centroide_topic(topic_id, simular=False):
                 ON t.tweetid = tt.tweetid
             JOIN tweet_embeddings e
                 ON e.tweetid = tt.tweetid
+               AND e.model_name = %s
             WHERE tt.topic_id = %s
               AND {helper.TOPIC_PRINCIPAL_SQL}
             """,
-            (topic_id,)
+            (MODEL_NAME, topic_id)
         )
 
         resultados = cursor.fetchall()
@@ -265,73 +295,59 @@ def recalcular_centroide_topic(topic_id, simular=False):
             {
                 "tweetid": row["tweetid"],
                 "text": row["text"],
-                "embedding": json.loads(
-                    row["embedding_vector"]
-                )
+                "embedding": helper.centrar(json.loads(row["embedding_vector"])).tolist()
             }
             for row in resultados
         ])
 
         # 3. Calcular centroide robusto
-        nuevo, utilizados, mediana = (
-            calcular_centroide_robusto(df)
-        )
+        nuevo, utilizados, mediana = calcular_centroide_robusto(df)
 
-        if (
-            nuevo is None
-            or utilizados < MIN_EMBEDDINGS_RECALCULO
-        ):
-            print(
-                f"Topic {topic_id}: "
-                "embeddings insuficientes"
-            )
+        if nuevo is None or utilizados < MIN_EMBEDDINGS_RECALCULO:
+            print(f"Topic {topic_id}: embeddings insuficientes")
             return False
 
-        centroide_nuevo = np.asarray(
-            nuevo,
-            dtype=np.float64
-        )
+        centroide_nuevo = np.asarray(nuevo, dtype=np.float64)
 
-        if centroide_nuevo.shape != centroide_anterior.shape:
-            print(f"Topic {topic_id}: dimensiones incompatibles")
+        if centroide_nuevo.shape[0] != EMB_DIM:
+            print(f"Topic {topic_id}: dimensión inesperada {centroide_nuevo.shape}")
             return False
-
-        # 4. Medir cuánto cambió el centroide
-        similitud = float(
-            centroide_anterior @ centroide_nuevo
-        )
 
         print(f"\nTOPIC {topic_id}")
         print(f"Tweets: {len(df)}")
         print(f"Embeddings únicos: {utilizados}")
         print(f"Similitud mediana: {mediana:.4f}")
-        print(f"Similitud antiguo/nuevo: {similitud:.4f}")
 
-        # 5. Evitar cambios demasiado grandes
-        if similitud < SIMILITUD_MINIMA_ACTUALIZACION:
+        if centroide_viejo:
+            # Migración: el centroide viejo no se puede combinar con el nuevo
+            print(f"Topic {topic_id}: centroide migrado al modelo nuevo")
+            centroide_final = centroide_nuevo
 
-            print(
-                f"Topic {topic_id}: actualización bloqueada "
-                "por cambio excesivo"
+        else:
+            # 4. Medir cuánto cambió el centroide
+            similitud = float(centroide_anterior @ centroide_nuevo)
+            print(f"Similitud antiguo/nuevo: {similitud:.4f}")
+
+            # 5. Evitar cambios demasiado grandes
+            if similitud < SIMILITUD_MINIMA_ACTUALIZACION:
+                print(
+                    f"Topic {topic_id}: actualización bloqueada "
+                    "por cambio excesivo"
+                )
+                return False
+
+            # 6. Combinar centroide anterior y nuevo
+            centroide_final = (
+                (1 - PESO_CENTROIDE_NUEVO) * centroide_anterior
+                + PESO_CENTROIDE_NUEVO * centroide_nuevo
             )
-
-            return False
-
-        # 6. Combinar centroide anterior y nuevo
-        centroide_final = (
-            (1 - PESO_CENTROIDE_NUEVO)
-            * centroide_anterior
-            +
-            PESO_CENTROIDE_NUEVO
-            * centroide_nuevo
-        )
 
         norma = np.linalg.norm(centroide_final)
 
         if norma <= 0:
             return False
 
-        centroide_final /= norma
+        centroide_final = centroide_final / norma
 
         if simular:
             print("SIMULACIÓN: centroide no guardado")
@@ -345,10 +361,7 @@ def recalcular_centroide_topic(topic_id, simular=False):
                 updated_at = NOW()
             WHERE topic_id = %s
             """,
-            (
-                json.dumps(centroide_final.tolist()),
-                topic_id
-            )
+            (json.dumps(centroide_final.tolist()), topic_id)
         )
 
         connection.commit()
@@ -364,6 +377,9 @@ def recalcular_centroide_topic(topic_id, simular=False):
     finally:
         cursor.close()
         connection.close()
+        
+        
+        
 def recalcular_total_tweets_topic(topic_id):
     connection = get_db_connection()
     cursor = connection.cursor()
