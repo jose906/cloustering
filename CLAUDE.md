@@ -45,6 +45,10 @@ datos/                  NO SE SUBE: CSV de auditoría y decisiones, respaldos, m
   (`INSTANCE_CONNECTION_NAME`). En local, `main.py` carga `.env` (python-dotenv o un cargador mínimo).
   `embbedings.py` usa solo el socket.
 - La misma imagen sirve para los dos: CMD `python app.py` (servicio) y `python main.py` (Job).
+- Servicio: `/embeddings` y `/clasificar` (GET/POST). `/clasificar` = `main.clasificar_pendientes`:
+  especiales, __FORMATO__ y clasificar_lote sobre los tweets sin tópico de las últimas 6 h (lotes de
+  200, tope 25 s, caché de referencias 10 min). No agrupa, no crea, no reabre, no desactiva ni recalcula
+  centroides (eso es del Job). Escribe solo si el servicio tiene DRY_RUN=0; `?dry_run=1` fuerza simulación.
 
 ## Datos clave
 - `tweet_embeddings` tiene UNIQUE (tweetid, model_name): conviven filas MiniLM (384) y Gemini (768).
@@ -288,6 +292,9 @@ Tabla por umbral (grupos, tweets cubiertos, COHERENTE/AMPLIO/MEZCLADO de 25),
 No modificar main.py hasta la aprobación del usuario.
 
 ## PENDIENTE (no empezar sin confirmación)
+- **Antes de actualizar la imagen del Job, ponerle la variable DRY_RUN=0.** main.py lee DRY_RUN del
+  entorno y, si no está, simula (no escribe). El Job cloustering sigue con su imagen actual; por ahora
+  solo se despliega /clasificar en el servicio.
 - Antes de desplegar main.py: cambiar la clave de MySQL; configurar las variables del Job (ver
   Arquitectura); revisar SECONDARY_TOPIC_THRESHOLD en Cloud Run; decidir el backfill de los pendientes
   de más de 72 h; recién después DRY_RUN=0 y reactivar Scheduler (con aprobación).

@@ -16,6 +16,7 @@ AHORA="2026-11-20 12:00" (opcional, solo para pruebas): simula la ejecución en 
 import json
 import os
 import sys
+import threading
 import time
 from datetime import timedelta
 
@@ -33,7 +34,7 @@ sys.modules.setdefault("main", sys.modules[__name__])
 MODEL_NAME = "gemini-embedding-001-v2"   # limpieza v2 (2.2-3b)
 EMB_DIM = 768
 
-DRY_RUN = 0
+DRY_RUN = os.getenv("DRY_RUN", "1").strip().lower() not in ("0", "false", "no")   # por defecto: simular
 HORAS_PROCESO = 72               # ventana de cada ejecución (= ventana de grupos y ciclo de vida)
 HORAS_UTC_TWEETS = -4            # Tweets.created está en hora de Bolivia (UTC-4); NOW() de la base es UTC
 
@@ -76,15 +77,16 @@ def _cargar_env(ruta=os.path.join(os.path.dirname(os.path.abspath(__file__)), ".
 _cargar_env()
 
 
-DB_CONFIG = {
-    "user": os.getenv("DB_USER"),
-    "password": os.getenv("DB_PASS"),
-    "database": os.getenv("DB_NAME"),   # local: la IP del .env
-    "port": int(os.getenv("DB_PORT", "3306")),
-    "unix_socket": os.getenv("INSTANCE_CONNECTION_NAME") and f"/cloudsql/{os.getenv('INSTANCE_CONNECTION_NAME')}",  # Cloud Run
-    "connection_timeout": 10,
-    "charset": "utf8mb4",
-}
+def _config_db():
+    """DB_HOST (local, por IP) o, si no está, el socket de Cloud SQL (INSTANCE_CONNECTION_NAME)."""
+    base = {"user": os.getenv("DB_USER"), "password": os.getenv("DB_PASS"), "database": os.getenv("DB_NAME"),
+            "connection_timeout": 10, "charset": "utf8mb4"}
+    if os.getenv("DB_HOST"):
+        return {**base, "host": os.environ["DB_HOST"], "port": int(os.getenv("DB_PORT", "3306"))}
+    return {**base, "unix_socket": f"/cloudsql/{os.getenv('INSTANCE_CONNECTION_NAME')}"}
+
+
+DB_CONFIG = _config_db()
 
 _POOL = None
 
@@ -687,8 +689,29 @@ def calcular_centroide_robusto(grupo):
     )
 
 
+REFERENCIAS_TTL = 0          # segundos; 0 = sin caché (Job). El servicio Flask lo sube (ruta /clasificar).
+_CACHE_REFERENCIAS = {}      # topic_id -> (expira, referencias)
+_LOCK_REFERENCIAS = threading.Lock()
+
+
 def get_referencias_topics(topic_ids, topics_existentes):
-    return helper.cargar_referencias_topics(get_db_connection, topic_ids, topics_existentes)
+    """Referencias de los tópicos pedidos. Con REFERENCIAS_TTL > 0 se cachean por tópico en memoria.
+    Solo se devuelven tópicos presentes en `topics_existentes` (activos), y los que ya no lo están se
+    borran del caché: nunca se usan referencias de un tópico desactivado."""
+    if REFERENCIAS_TTL <= 0:
+        return helper.cargar_referencias_topics(get_db_connection, topic_ids, topics_existentes)
+    activos = {int(t["topic_id"]) for t in topics_existentes}
+    ids = {int(t) for t in topic_ids} & activos
+    with _LOCK_REFERENCIAS:
+        ahora = time.time()
+        for t in [t for t in _CACHE_REFERENCIAS if t not in activos]:
+            del _CACHE_REFERENCIAS[t]
+        faltan = sorted(t for t in ids if t not in _CACHE_REFERENCIAS or _CACHE_REFERENCIAS[t][0] < ahora)
+        if faltan:
+            nuevas = helper.cargar_referencias_topics(get_db_connection, faltan, topics_existentes)
+            for t in faltan:
+                _CACHE_REFERENCIAS[t] = (ahora + REFERENCIAS_TTL, nuevas.get(t))
+        return {t: _CACHE_REFERENCIAS[t][1] for t in ids if _CACHE_REFERENCIAS[t][1] is not None}
 
 
 def obtener_candidatos_topics(embeddings, topics, eventos=()):
@@ -858,6 +881,55 @@ def _log(dry_run, texto):
     print(("[DRY_RUN] " if dry_run else "") + texto)
 
 
+def clasificar_pendientes(horas=HORAS_PROCESO, dry_run=DRY_RUN, ahora=None, topics=None, lote=None,
+                          tiempo_max=None):
+    """Especiales, __FORMATO__ y clasificar_lote sobre los tweets sin tópico (embedding v2) de las últimas
+    `horas`. NO agrupa, no crea, no reabre, no desactiva ni recalcula centroides (eso es del Job).
+    `lote` y `tiempo_max` (segundos) limitan cada llamada: los tweets que no se alcanzan quedan para la
+    siguiente. Con dry_run solo registra lo que insertaría."""
+    inicio = time.time()
+    ahora = ahora or leer_ahora()
+    tweets = get_tweet_embedding(horas / 24, ahora)
+    especiales = get_especial_topics()
+    ids_especiales = set(especiales.values())
+    id_formato = especiales.get("__FORMATO__")
+    topics = get_topic_embeddings() if topics is None else topics
+    nombres = {int(t["topic_id"]): t["topic_name"] for t in topics}
+    nombres.update({v: k for k, v in especiales.items()})
+
+    lote = lote or max(len(tweets), 1)
+    partes_a, partes_p, procesados, recibieron = [], [], [], set()
+    for i in range(0, len(tweets), lote):
+        if tiempo_max is not None and i > 0 and time.time() - inicio >= tiempo_max:
+            break
+        parte = tweets[i:i + lote]
+        asignados, pendientes = clasificar_lote(parte, topics, especiales)
+        if dry_run:
+            for topic_id, n in asignados.groupby("topic_id")["tweetid"].nunique().sort_values(ascending=False).items():
+                _log(True, f"INSERT topic_tweets: {n} tweets -> tópico {topic_id} «{str(nombres.get(topic_id, '?'))[:60]}»")
+            recibieron |= set(asignados.drop_duplicates("tweetid")["topic_id"].astype(int)) - ids_especiales
+        elif not asignados.empty:
+            recibieron |= insert_tweets_topic(asignados) - ids_especiales
+        partes_a.append(asignados)
+        partes_p.append(pendientes)
+        procesados.extend(parte)
+
+    asignados = (pd.concat(partes_a, ignore_index=True) if partes_a
+                 else pd.DataFrame(columns=["tweetid", "topic_id", "similarity"]))
+    pendientes = pd.concat(partes_p, ignore_index=True) if partes_p else pd.DataFrame()
+    principales = asignados.drop_duplicates("tweetid")      # la primera fila de cada tweet es la principal
+    formato = int((principales["topic_id"] == id_formato).sum())
+    especiales_n = int(principales["topic_id"].isin(ids_especiales).sum()) - formato
+    return {
+        "tweets": procesados, "especiales_ids": especiales, "topics": topics, "nombres": nombres,
+        "asignados": asignados, "pendientes": pendientes, "recibieron": recibieron,
+        "conteos": {"leidos": len(procesados), "sin_procesar": len(tweets) - len(procesados),
+                    "especiales": especiales_n, "formato": formato,
+                    "asignados": len(principales) - especiales_n - formato, "pendientes": len(pendientes),
+                    "segundos": round(time.time() - inicio, 1)},
+    }
+
+
 def ejecutar_procesamiento(dry_run=DRY_RUN, ahora=None):
     import nuevas_noticias as nn
 
@@ -878,43 +950,30 @@ def ejecutar_procesamiento(dry_run=DRY_RUN, ahora=None):
     # 1. DATOS
     # ==========================================
     marca = lambda etapa: print(f"[{time.time() - inicio:6.1f} s] {etapa}")
-    tweets = get_tweet_embedding(HORAS_PROCESO / 24, ahora)
-    marca("tweets leídos")
-    especiales = get_especial_topics()
-    ids_especiales = set(especiales.values())
-    id_formato = especiales.get("__FORMATO__")
     estado = nn.leer_ultimo_tweet(ahora)                      # activos: (primer tweet, último <= ahora)
     marca("último tweet de los tópicos activos leído")
     futuros = {t for t, (primero, _) in estado.items() if primero is not None and primero > ahora_ts}
     topics = [t for t in get_topic_embeddings() if int(t["topic_id"]) not in futuros]
-    nombres = {int(t["topic_id"]): t["topic_name"] for t in topics}
-    nombres.update({v: k for k, v in especiales.items()})
+
+    # ==========================================
+    # 2. ESPECIALES, FORMATO Y CLASIFICACION (lo mismo que la ruta /clasificar del servicio)
+    # ==========================================
+    c = clasificar_pendientes(HORAS_PROCESO, dry_run, ahora, topics=topics)
+    marca("tweets leídos y clasificados")
+    tweets, asignados, pendientes = c["tweets"], c["asignados"], c["pendientes"]
+    especiales, nombres, recibieron = c["especiales_ids"], c["nombres"], c["recibieron"]
+    ids_especiales = set(especiales.values())
     resumen["tweets"] = len(tweets)
+    resumen["formato"], resumen["especiales"] = c["conteos"]["formato"], c["conteos"]["especiales"]
+    resumen["clasificados"] = c["conteos"]["asignados"]
     print(f"Tweets sin tópico en la ventana: {len(tweets)} | tópicos activos: {len(topics)}"
           + (f" (ignorados {len(futuros)} creados después de AHORA)" if futuros else ""))
 
-    # ==========================================
-    # 2. ESPECIALES, FORMATO Y CLASIFICACION
-    # ==========================================
-    asignados, pendientes = clasificar_lote(tweets, topics, especiales)
-    marca("clasificación")
-    creado ={t["tweetid"]: pd.Timestamp(t["created"]) for t in tweets}
-    principales = asignados.drop_duplicates("tweetid")      # la primera fila de cada tweet es la principal
-    resumen["formato"] = int((principales["topic_id"] == id_formato).sum())
-    resumen["especiales"] = int(principales["topic_id"].isin(ids_especiales).sum()) - resumen["formato"]
-    resumen["clasificados"] = len(principales) - resumen["especiales"] - resumen["formato"]
-
-    recibieron = set(principales["topic_id"].astype(int)) - ids_especiales   # para recalcular centroides
+    creado = {t["tweetid"]: pd.Timestamp(t["created"]) for t in tweets}
     ultimo_en_corrida = {}                                                   # topic_id -> último tweet asignado
     for fila in asignados.itertuples(index=False):
-        t, c = int(fila.topic_id), creado[fila.tweetid]
-        ultimo_en_corrida[t] = max(ultimo_en_corrida.get(t, c), c)
-
-    if dry_run:
-        for topic_id, n in asignados.groupby("topic_id")["tweetid"].nunique().sort_values(ascending=False).items():
-            _log(True, f"INSERT topic_tweets: {n} tweets -> tópico {topic_id} «{str(nombres.get(topic_id, '?'))[:60]}»")
-    elif not asignados.empty:
-        recibieron = insert_tweets_topic(asignados) - ids_especiales
+        t, c_ = int(fila.topic_id), creado[fila.tweetid]
+        ultimo_en_corrida[t] = max(ultimo_en_corrida.get(t, c_), c_)
 
     # ==========================================
     # 3. GRUPOS DE NOTICIAS NUEVAS
