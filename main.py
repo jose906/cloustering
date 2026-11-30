@@ -33,7 +33,7 @@ sys.modules.setdefault("main", sys.modules[__name__])
 MODEL_NAME = "gemini-embedding-001-v2"   # limpieza v2 (2.2-3b)
 EMB_DIM = 768
 
-DRY_RUN = os.getenv("DRY_RUN", "1").strip().lower() not in ("0", "false", "no")
+DRY_RUN = 0
 HORAS_PROCESO = 72               # ventana de cada ejecución (= ventana de grupos y ciclo de vida)
 HORAS_UTC_TWEETS = -4            # Tweets.created está en hora de Bolivia (UTC-4); NOW() de la base es UTC
 
