@@ -7,6 +7,7 @@ qué umbrales corresponden ahora.
 
 Antes de escribir guarda un respaldo JSON con todos los centroides actuales.
 """
+import os, sys; sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # raíz del repo (helper, main)
 import json
 import sys
 from datetime import datetime
@@ -113,11 +114,7 @@ def main():
     cur = conn.cursor(dictionary=True)
 
     cur.execute("SELECT topic_id, embedding_vector FROM topic_embeddings")
-    respaldo = {r["topic_id"]: r["embedding_vector"] for r in cur.fetchall()}
-    archivo = f"respaldo_centroides_{datetime.now():%Y%m%d_%H%M%S}.json"
-    with open(archivo, "w") as f:
-        json.dump(respaldo, f)
-    print(f"Respaldo guardado: {archivo} ({len(respaldo)} centroides)")
+    centroides_actuales = {r["topic_id"]: r["embedding_vector"] for r in cur.fetchall()}
 
     marcas = ",".join(["%s"] * len(TOPICS_ESPECIALES))
     cur.execute(f"""
@@ -153,20 +150,40 @@ def main():
         diagnostico_centroides(d, nuevos)
         diagnostico_referencias(d, nuevos)
 
+    # Tópicos activos y no especiales que no se pudieron recalcular: su centroide quedaría en el espacio
+    # anterior (mismas 768 dims, así que main.py no lo descartaría). Se desactivan.
+    cur.execute(f"SELECT topic_id FROM topics WHERE active = 1 AND topic_name NOT IN ({marcas})",
+                tuple(TOPICS_ESPECIALES))
+    desactivar = sorted(int(r["topic_id"]) for r in cur.fetchall() if int(r["topic_id"]) not in nuevos)
+    print(f"\nTópicos activos no especiales sin recalcular (se desactivan con --guardar): {len(desactivar)}")
+
+    archivo = f"respaldo_centroides_{datetime.now():%Y%m%d_%H%M%S}.json"
+    with open(archivo, "w") as f:
+        json.dump({"centroides": centroides_actuales, "topicos_desactivados": desactivar}, f)
+    print(f"Respaldo guardado: {archivo} ({len(centroides_actuales)} centroides, "
+          f"{len(desactivar)} ids a desactivar)")
+
     if SIMULAR:
         print("\nSIMULACIÓN: no se modificó la base. Ejecuta con --guardar para aplicar.")
         cur.close()
         conn.close()
         return
 
-    cur.executemany(
-        "UPDATE topic_embeddings SET embedding_vector = %s, updated_at = NOW() WHERE topic_id = %s",
-        [(json.dumps(c), tid) for tid, (c, _, _) in nuevos.items()],
-    )
-    conn.commit()
-    print(f"\nCentroides actualizados: {len(nuevos)}")
-    cur.close()
-    conn.close()
+    try:
+        cur.executemany(
+            "UPDATE topic_embeddings SET embedding_vector = %s, updated_at = NOW() WHERE topic_id = %s",
+            [(json.dumps(c), tid) for tid, (c, _, _) in nuevos.items()],
+        )
+        if desactivar:
+            cur.executemany("UPDATE topics SET active = 0 WHERE topic_id = %s", [(t,) for t in desactivar])
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        cur.close()
+        conn.close()
+    print(f"\nCentroides actualizados: {len(nuevos)} | tópicos desactivados: {len(desactivar)}")
 
 
 if __name__ == "__main__":

@@ -7,7 +7,7 @@ import os
 import numpy as np
 
 
-MODEL_NAME = "gemini-embedding-001"
+MODEL_NAME = "gemini-embedding-001-v2"   # limpieza v2 (2.2-3b)
 
 URL_REGEX = re.compile(r"https?://\S+|www\.\S+")
 
@@ -307,9 +307,37 @@ def topics_principales(filas):
     return set(primer_topic.values())
 
 
+# Minuto a minuto de partidos (plantilla de La Razón; adelanto de la parte 4 -> __FORMATO__).
+# En 30 días atrapa 231 tweets, todos de @LaRazon_Bolivia (2.2-4).
+_RE_MARCADOR_POR_EQUIPO = re.compile(r"\(\s*\d{1,2}\s*\)\s*(?:vs\.?|y|-)\s*\(\s*\d{1,2}\s*\)", re.I)  # @A (1) vs (0) @B
+_RE_MARCADOR_ENTRE_EQUIPOS = re.compile(r"[@#][\w.]+\s*\(\s*\d{1,2}\s*-\s*\d{1,2}\s*\)\s*[@#]\w")      # @A (1-0) @B
+_RE_MINUTO_PARTIDO = re.compile(r"\b\d{1,3}\s*['’´]\s*(?:PT|ST)\b")                                    # 25'PT, 31’ST
+_RE_INICIO_RELATO = re.compile(
+    r"^\s*(?:comienza el (?:partido|segundo tiempo)|termin[óo] el (?:partido|primer tiempo)"
+    r"|final del (?:partido|primer tiempo)|primeros (?:minutos|instantes)|cerca a los \d+ minutos)\b",
+    re.I,
+)
+_RE_MENCION = re.compile(r"[@#]\w")
+
+
+def es_minuto_a_minuto(texto):
+    """Relato en vivo de un partido. Un marcador suelto "(0-1)" NO alcanza: aparece en notas normales."""
+    t = unicodedata.normalize("NFKC", str(texto or ""))
+    return bool(
+        _RE_MARCADOR_POR_EQUIPO.search(t)
+        or _RE_MARCADOR_ENTRE_EQUIPOS.search(t)
+        or _RE_MINUTO_PARTIDO.search(t)
+        or (_RE_INICIO_RELATO.search(t) and _RE_MENCION.search(t))
+    )
+
+
 def detectar_topic_especial(texto):
     texto_original = str(texto).strip()
     texto_lower = texto_original.lower()
+
+    # 0. Minuto a minuto de partidos
+    if es_minuto_a_minuto(texto_original):
+        return "__FORMATO__"
 
     # 1. Resumen de noticias
     if (

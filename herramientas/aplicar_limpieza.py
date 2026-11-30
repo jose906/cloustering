@@ -22,6 +22,7 @@ Qué hace cada acción
 "Liberar" = borrar todas las filas de topic_tweets de ese tweet, para que main.py
 lo vuelva a clasificar desde cero. No se borra ningún tweet ni ningún tópico.
 """
+import os, sys; sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # raíz del repo (helper, main)
 import json
 import os
 import sys

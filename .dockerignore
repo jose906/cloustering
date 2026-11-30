@@ -1,0 +1,9 @@
+# Lista blanca: la imagen lleva solo producción (servicio de embeddings + Job de main.py).
+*
+!app.py
+!embbedings.py
+!main.py
+!helper.py
+!nuevas_noticias.py
+!media_embeddings.json
+!requirements.txt

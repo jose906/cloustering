@@ -1,5 +1,6 @@
 """Calcula el vector medio de los embeddings del modelo nuevo (últimos 30 días)
 y lo guarda en media_embeddings.json. Se ejecuta una sola vez."""
+import os, sys; sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # raíz del repo (helper, main)
 import json
 from datetime import datetime
 
@@ -30,9 +31,10 @@ cur.close()
 conn.close()
 
 media = suma / n
-with open("media_embeddings.json", "w") as f:
+RAIZ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # la lee helper.py desde la raíz
+with open(os.path.join(RAIZ, "media_embeddings.json"), "w") as f:
     json.dump({"model_name": MODEL_NAME, "n": n,
                "fecha": datetime.now().isoformat(timespec="seconds"),
                "media": media.round(7).tolist()}, f)
 print(f"Vector medio de {n} tweets | norma = {np.linalg.norm(media):.3f}")
-print("Guardado en media_embeddings.json")
+print(f"Guardado en {os.path.join(RAIZ, 'media_embeddings.json')}")

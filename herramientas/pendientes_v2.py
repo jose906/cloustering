@@ -3,6 +3,7 @@ Solo lectura (SELECT).
 
     python pendientes_v2.py
 """
+import os, sys; sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # raíz del repo (helper, main)
 from main import get_db_connection
 
 MODEL_TAG = "gemini-embedding-001-v2"

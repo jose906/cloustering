@@ -3,11 +3,5 @@ scikit-learn==1.7.2
 joblib
 numpy
 pandas
-hdbscan
-umap-learn
 flask
 google-genai>=1.0.0
-
-
-
-

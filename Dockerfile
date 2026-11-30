@@ -1,10 +1,8 @@
 FROM python:3.10-slim
 
-# Dependencias del sistema requeridas por UMAP y HDBSCAN
-RUN apt-get update && apt-get install -y \
-    build-essential \
-    python3-dev \
-    && rm -rf /var/lib/apt/lists/*
+# Sin dependencias del sistema: todos los paquetes de requirements.txt se instalan desde wheels
+# binarios (verificado con pip download --only-binary=:all: para cp310 / linux x86_64).
+# build-essential y python3-dev solo hacían falta para compilar hdbscan y umap-learn (eliminados en 2.2-4).
 
 WORKDIR /app
 
@@ -13,8 +11,8 @@ COPY requirements.txt .
 
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Copiar código
+# Copiar código (el .dockerignore deja pasar solo los archivos de producción)
 COPY . .
 
-# Ejecutar el procesamiento cuando se inicie el Job
+# Servicio de embeddings. El Job de main.py usa esta misma imagen con el comando: python main.py
 CMD ["python", "app.py"]

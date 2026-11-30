@@ -1,4 +1,5 @@
 """Simula la clasificación de main.py sobre los tweets sin tópico. NO escribe en la base."""
+import os, sys; sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # raíz del repo (helper, main)
 import pandas as pd
 
 import main

@@ -1,70 +1,100 @@
+"""Netvora: clasifica los tweets sin tópico y detecta noticias nuevas (2.2 parte 4).
+
+En cada ejecución (ventana: últimas HORAS_PROCESO horas):
+  1. Especiales y __FORMATO__ (helper.detectar_topic_especial, incluye el minuto a minuto).
+  2. clasificar_lote contra los tópicos activos (UMBRAL_CANDIDATO = 0.60 + referencias).
+  3. Los que quedan sin asignar (con embedding v2 y contenido) se agrupan con nuevas_noticias.
+     Cada grupo válido: activo con centroide >= 0.75 -> asignar; si no, inactivo reabrible >= 0.75 -> reabrir;
+     si no, tópico nuevo.
+  4. Ciclo de vida: se desactivan los tópicos no especiales cuyo MAX(Tweets.created) tiene más de 72 h.
+  5. Se recalculan los centroides de los tópicos que recibieron tweets.
+
+DRY_RUN=1 (por defecto): calcula todo y registra qué se insertaría/actualizaría/desactivaría, SIN escribir.
+DRY_RUN=0: escribe en MySQL.
+AHORA="2026-11-20 12:00" (opcional, solo para pruebas): simula la ejecución en ese momento (hora de Tweets.created).
+"""
 import json
 import os
 import sys
+import time
+from datetime import timedelta
+
 import mysql.connector
+from mysql.connector.pooling import MySQLConnectionPool
 import pandas as pd
 import numpy as np
-from sklearn.metrics.pairwise import cosine_similarity
-import umap
-import hdbscan
 import helper
-from datetime import datetime
+
+# Al ejecutar `python main.py` el módulo se llama __main__; nuevas_noticias hace `import main` y debe
+# recibir este mismo módulo, no una segunda copia.
+sys.modules.setdefault("main", sys.modules[__name__])
 
 
+MODEL_NAME = "gemini-embedding-001-v2"   # limpieza v2 (2.2-3b)
+EMB_DIM = 768
 
+DRY_RUN = os.getenv("DRY_RUN", "1").strip().lower() not in ("0", "false", "no")
+HORAS_PROCESO = 72               # ventana de cada ejecución (= ventana de grupos y ciclo de vida)
+HORAS_UTC_TWEETS = -4            # Tweets.created está en hora de Bolivia (UTC-4); NOW() de la base es UTC
 
-
-
-
-MODEL_NAME = "gemini-embedding-001"
-EMB_DIM = 768   
-
-# Umbrales en el espacio CENTRADO (calibrados 29-11-2026 con reconstruir.py)
-UMBRAL = 0.40                    # solo se usa en diagnosticar_fusiones
-UMBRAL_NUEVO_TOPIC = 0.75        # cluster nuevo vs tópico existente; p90 entre tópicos = 0.746
-UMBRAL_TWEET_CLUSTER = 0.75
-MARGEN_TOPIC = 0.05              # antes 0.03; las similitudes ahora están más repartidas
-APOYO_MINIMO_FUSION = 0.70
-
-MIN_TWEETS_CLUSTER = 38          # se reemplaza en la siguiente parte del 2.2
-MIN_TEXTOS_UNICOS_CLUSTER = 28   # se reemplaza en la siguiente parte del 2.2
-SIMILITUD_MINIMA_MIEMBRO = 0.55  # antes 0.69 (provisional, se revisa en la siguiente parte)
-VENTANAS_DIAS = (14, 30)
-
+# Umbrales en el espacio CENTRADO
 UMBRAL_CANDIDATO = 0.60          # validado en 2.2-1b: precisión 30/45 (67%), asigna 14%
 CANDIDATOS_POR_TWEET = 5         # antes 2: el centroide falla ~13%, las referencias corrigen
 MARGEN_REFERENCIAS = 0.05        # antes 0.03; empate si los dos mejores difieren menos que esto
 
 MAX_TOPICS_PER_TWEET = max(1, int(os.getenv("MAX_TOPICS_PER_TWEET", "3")))
-SECONDARY_TOPIC_THRESHOLD = float(os.getenv("SECONDARY_TOPIC_THRESHOLD", "0.65"))  # antes 0.84
+SECONDARY_TOPIC_THRESHOLD = float(os.getenv("SECONDARY_TOPIC_THRESHOLD", "0.70"))  # v2: > p90 ajeno 0.691
 
-# Criterios conservadores de creación
-UMBRAL_NOVEDAD_CENTROIDE = 0.75  # antes 0.78
-MAX_FRACCION_COINCIDENCIAS_EXISTENTES = 0.10
+# Detección de noticias nuevas: ver nuevas_noticias.py (UMBRAL_GRUPO, UMBRAL_ASIGNAR_GRUPO,
+# UMBRAL_REABRIR_GRUPO, DIAS_REAPERTURA, HORAS_VIDA, MEDIOS_HERMANOS, TOPICS_NO_REABRIBLES).
+# 2.2-4: aquí estaban las constantes del camino UMAP+HDBSCAN, eliminado (MIN_TWEETS_CLUSTER = 38,
+# MIN_TEXTOS_UNICOS_CLUSTER, SIMILITUD_MINIMA_MIEMBRO, VENTANAS_DIAS = (14, 30), UMBRAL_NUEVO_TOPIC,
+# UMBRAL_NOVEDAD_CENTROIDE, UMBRAL_TWEET_CLUSTER, MARGEN_TOPIC, APOYO_MINIMO_FUSION,
+# MAX_FRACCION_COINCIDENCIAS_EXISTENTES, UMBRAL). Versión anterior: git (commit 410d34a).
 
 # Estabilidad de los centroides existentes (se revisa en el paso 2.3)
 PESO_CENTROIDE_NUEVO = 0.20
 SIMILITUD_MINIMA_ACTUALIZACION = 0.97
 MIN_EMBEDDINGS_RECALCULO = 10
 
+def _cargar_env(ruta=os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")):
+    """Solo en local: carga .env sin pisar variables ya definidas. En la imagen no hay .env."""
+    if not os.path.exists(ruta):
+        return
+    try:
+        from dotenv import load_dotenv
+        load_dotenv(ruta, override=False)
+    except ImportError:                      # cargador mínimo: CLAVE=valor por línea
+        with open(ruta, encoding="utf-8") as f:
+            for linea in f:
+                linea = linea.strip()
+                if linea and not linea.startswith("#") and "=" in linea:
+                    clave, valor = linea.split("=", 1)
+                    os.environ.setdefault(clave.strip(), valor.strip().strip("'\""))
+
+
+_cargar_env()
+
+"""
 DB_CONFIG = {
-            # IP pública o nombre interno de Cloud SQL
-    "user": os.environ.get("DB_USER"),
-    "password": os.environ.get("DB_PASS"),
-    "database": os.environ.get("DB_NAME"),
-    "unix_socket": f"/cloudsql/{os.environ.get('INSTANCE_CONNECTION_NAME')}",
+    "user": os.getenv("DB_USER"),
+    "password": os.getenv("DB_PASS"),
+    "database": os.getenv("DB_NAME"),   # local: la IP del .env
+    "port": int(os.getenv("DB_PORT", "3306")),
+    "unix_socket": os.getenv("INSTANCE_CONNECTION_NAME") and f"/cloudsql/{os.getenv('INSTANCE_CONNECTION_NAME')}",  # Cloud Run
+    "connection_timeout": 10,
     "charset": "utf8mb4",
-    "port": "3306",
-}
+}"""
 DB_CONFIG = {
     
+    "host": "34.69.57.221",
     "user": "admin",
     "password": "Admin123!",
     "database": "Analisis",
-    "host" : "34.69.57.221",
-    "charset": "utf8mb4",
     "port": "3306",
+    
 }
+_POOL = None
 
 
 TOPICS_ESPECIALES = [
@@ -79,8 +109,17 @@ TOPICS_ESPECIALES = [
 ]
 
 def get_db_connection():
-
-    return mysql.connector.connect(**DB_CONFIG)
+    """Conexión del pool; conn.close() la devuelve al pool. El pool se crea en el primer uso
+    (MySQLConnectionPool abre las pool_size conexiones al crearse; las herramientas importan main)."""
+    global _POOL
+    if _POOL is None:
+        _POOL = MySQLConnectionPool(
+            pool_name="main",
+            pool_size=20,
+            pool_reset_session=True,
+            **DB_CONFIG
+        )
+    return _POOL.get_connection()
 
 
 def get_topic_embeddings():
@@ -133,7 +172,22 @@ def get_topic_embeddings():
     return topics
 
 
-def get_tweet_embedding(dias=VENTANAS_DIAS[0]):
+def leer_ahora():
+    """Momento de la ejecución en la hora de Tweets.created. La variable AHORA lo fija (solo pruebas)."""
+    if os.getenv("AHORA"):
+        return pd.Timestamp(os.getenv("AHORA")).to_pydatetime()
+    connection = get_db_connection()
+    cursor = connection.cursor()
+    cursor.execute("SELECT UTC_TIMESTAMP() + INTERVAL %s HOUR", (HORAS_UTC_TWEETS,))
+    ahora = cursor.fetchone()[0]
+    cursor.close()
+    connection.close()
+    return ahora
+
+
+def get_tweet_embedding(dias=HORAS_PROCESO / 24, ahora=None):
+    """Tweets sin tópico, con embedding v2, creados en [ahora - dias, ahora]. Vector CENTRADO."""
+    ahora = ahora or leer_ahora()
     connection = get_db_connection()
     cursor = connection.cursor(dictionary=True)
 
@@ -141,6 +195,9 @@ def get_tweet_embedding(dias=VENTANAS_DIAS[0]):
         SELECT
             t.tweetid,
             t.text,
+            t.created,
+            t.TweetUser_idTweetUser AS medio,
+            e.texto_preprocesado,
             e.embedding_vector
         FROM Tweets t
         JOIN tweet_embeddings e
@@ -149,11 +206,12 @@ def get_tweet_embedding(dias=VENTANAS_DIAS[0]):
         LEFT JOIN topic_tweets tt
             ON t.tweetid = tt.tweetid
         WHERE tt.tweetid IS NULL
-          AND t.created >= NOW() - INTERVAL %s DAY
+          AND t.created >= %s
+          AND t.created <= %s
         ORDER BY t.created, t.tweetid
     """
 
-    cursor.execute(query, (MODEL_NAME, dias))
+    cursor.execute(query, (MODEL_NAME, ahora - timedelta(hours=dias * 24), ahora))
     results = cursor.fetchall()
 
     cursor.close()
@@ -165,6 +223,9 @@ def get_tweet_embedding(dias=VENTANAS_DIAS[0]):
         tweets.append({
             "tweetid": row["tweetid"],
             "text": row["text"],
+            "created": row["created"],
+            "medio": row["medio"],
+            "texto_preprocesado": row["texto_preprocesado"],
             "embedding": helper.centrar(json.loads(row["embedding_vector"])).tolist()
         })
 
@@ -412,22 +473,6 @@ def normalizar_vectores(vectores):
     return np.divide(matriz, normas, out=np.zeros_like(matriz), where=normas > 0)
 
 
-def mejores_topics(embeddings, topics):
-    matriz_topics = np.asarray([topic["embedding"] for topic in topics], dtype=np.float32)
-    for inicio in range(0, len(embeddings), 1000):
-        lote = np.asarray(embeddings[inicio:inicio + 1000], dtype=np.float32)
-        similitudes = cosine_similarity(lote, matriz_topics)
-        indices = np.argmax(similitudes, axis=1)
-        mejores = similitudes[np.arange(len(lote)), indices]
-        if len(topics) > 1:
-            segundos = np.partition(similitudes, -2, axis=1)[:, -2]
-            margenes = mejores - segundos
-        else:
-            margenes = np.full(len(lote), np.inf)
-        for indice, score, margen in zip(indices, mejores, margenes):
-            yield int(topics[indice]["topic_id"]), float(score), float(margen)
-
-
 def clasificar_lote(tweets, topics, topicos_especiales):
 
     asignados = []
@@ -545,851 +590,6 @@ def clasificar_lote(tweets, topics, topicos_especiales):
         ),
         pd.DataFrame(no_asignados)
     )
-def classify_tweets():
-    tweets = get_tweet_embedding()
-    if not tweets:
-        return pd.DataFrame()
-
-    especiales = get_especial_topics()
-    asignados, pendientes = clasificar_lote(tweets, get_topic_embeddings(), especiales)
-    print(f"Tweets asignados: {asignados['tweetid'].nunique()} | pendientes: {len(pendientes)}")
-    if not asignados.empty:
-        ids_especiales = set(especiales.values())
-        for topic_id in sorted(insert_tweets_topic(asignados) - ids_especiales):
-            recalcular_centroide_topic(topic_id)
-    return pendientes
-
-
-def detectar_nuevos_clusters(df_no_asignados):
-
-    if len(df_no_asignados) < MIN_TWEETS_CLUSTER:
-        print("Muy pocos tweets para detectar nuevos temas")
-        return None
-
-    embeddings = np.array(
-        df_no_asignados["embedding"].tolist(),
-        dtype=np.float32
-    )
-
-    reducer = umap.UMAP(
-        n_neighbors=min(30, len(embeddings) - 1),
-        n_components=15,
-        min_dist=0.0,
-        metric="cosine",
-        random_state=42
-    )
-
-    embeddings_umap = reducer.fit_transform(embeddings)
-
-    clusterer = hdbscan.HDBSCAN(
-        min_cluster_size=MIN_TWEETS_CLUSTER,
-        min_samples=8,
-        metric="euclidean",
-        cluster_selection_method="eom"
-    )
-
-    labels = clusterer.fit_predict(embeddings_umap)
-
-    df_clusters = df_no_asignados.copy()
-    df_clusters["cluster"] = labels
-
-    print(df_clusters["cluster"].value_counts())
-
-    return df_clusters
-
-def filtrar_clusters_por_calidad(
-    df_clusters,
-    similitud_minima=SIMILITUD_MINIMA_MIEMBRO,
-    min_tweets=MIN_TWEETS_CLUSTER
-):
-    grupos_validos = []
-
-    for cluster_id, grupo in df_clusters.groupby("cluster"):
-
-        if cluster_id == -1:
-            continue
-
-        grupo = grupo.drop_duplicates(subset="tweetid").copy()
-
-        if len(grupo) < min_tweets:
-            continue
-
-        vectores = normalizar_vectores(
-            grupo["embedding"].tolist()
-        )
-
-        while len(grupo) >= min_tweets:
-
-            # Comparación con el resto del grupo,
-            # excluyendo el propio tweet.
-            otros = vectores.sum(axis=0) - vectores
-
-            similitudes = np.einsum(
-                "ij,ij->i",
-                vectores,
-                normalizar_vectores(otros)
-            )
-
-            fuertes = similitudes >= similitud_minima
-
-            if fuertes.all():
-
-                textos = (
-                    grupo["text"]
-                    .fillna("")
-                    .astype(str)
-                    .str.casefold()
-                    .str.replace(r"\s+", " ", regex=True)
-                    .str.strip()
-                )
-
-                textos_unicos = textos[
-                    textos != ""
-                ].nunique()
-
-                if textos_unicos < MIN_TEXTOS_UNICOS_CLUSTER:
-
-                    print(
-                        f"Cluster {cluster_id} rechazado: "
-                        f"{textos_unicos} textos únicos "
-                        f"de {len(grupo)} tweets"
-                    )
-
-                    break
-
-                grupos_validos.append(grupo)
-
-                print(
-                    f"Cluster {cluster_id} válido: "
-                    f"{len(grupo)} tweets | "
-                    f"{textos_unicos} textos únicos"
-                )
-
-                break
-
-            grupo = grupo.loc[fuertes].copy()
-            vectores = vectores[fuertes]
-
-        print(
-            f"Cluster {cluster_id}: "
-            f"{len(grupo)} miembros tras el filtro"
-        )
-
-    if grupos_validos:
-        return pd.concat(grupos_validos)
-
-    return df_clusters.iloc[:0].copy()
-
-
-
-
-
-def calcular_centroides_nuevos(df_clusters):
-
-    if df_clusters is None or df_clusters.empty:
-        print("No hay clusters para calcular centroides")
-        return []
-
-    df_validos = df_clusters[
-        df_clusters["cluster"] != -1
-    ].copy()
-
-    centroides_nuevos = []
-
-    for cluster_id, grupo in df_validos.groupby("cluster"):
-
-        centroide, utilizados, similitud_mediana = (
-            calcular_centroide_robusto(grupo)
-        )
-
-        if centroide is None:
-            print(f"Cluster {cluster_id}: centroide inválido")
-            continue
-
-        if utilizados < MIN_TEXTOS_UNICOS_CLUSTER:
-            print(
-                f"Cluster {cluster_id}: "
-                f"muestra insuficiente ({utilizados})"
-            )
-            continue
-
-        centroides_nuevos.append({
-            "cluster": int(cluster_id),
-            "total_tweets": int(len(grupo)),
-            "embedding": centroide
-        })
-
-        print(
-            f"Cluster {cluster_id} | "
-            f"Tweets: {len(grupo)} | "
-            f"Embeddings únicos: {utilizados} | "
-            f"Similitud mediana: {similitud_mediana:.4f}"
-        )
-
-    return centroides_nuevos
-
-def comparar_centroides_con_topics(
-    centroides_nuevos, topics_existentes, umbral=UMBRAL_NUEVO_TOPIC
-):
-    if not centroides_nuevos:
-        print("No hay centroides nuevos")
-        return pd.DataFrame()
-
-    embeddings = [item["embedding"] for item in centroides_nuevos]
-    candidatos = (
-        mejores_topics(embeddings, topics_existentes)
-        if topics_existentes
-        else [(None, None, None)] * len(centroides_nuevos)
-    )
-    resultados = []
-    for centroide, (topic_id, score, margen) in zip(centroides_nuevos, candidatos):
-        resultados.append({
-            "cluster": centroide["cluster"],
-            "total_tweets": centroide["total_tweets"],
-            "topic_id_similar": topic_id,
-            "similarity": score,
-            "es_nuevo": score is None or score < umbral,
-            "fusion_ambigua": margen is not None and margen < MARGEN_TOPIC,
-        })
-
-    return pd.DataFrame(resultados)
-
-def preparar_clusters_similares(
-    df_clusters,
-    df_comparacion,
-    topics_existentes
-):
-
-    columnas = ["tweetid", "topic_id", "similarity"]
-
-    if df_comparacion.empty or not topics_existentes:
-        return pd.DataFrame(columns=columnas)
-
-    grupos = []
-
-    for fila in df_comparacion.itertuples(index=False):
-
-        if fila.es_nuevo or fila.fusion_ambigua:
-            continue
-
-        if pd.isna(fila.topic_id_similar):
-            continue
-
-        grupo = df_clusters[
-            df_clusters["cluster"] == fila.cluster
-        ].copy()
-
-        if grupo.empty:
-            continue
-
-        grupos.append((
-            fila.cluster,
-            int(fila.topic_id_similar),
-            grupo
-        ))
-
-    if not grupos:
-        return pd.DataFrame(columns=columnas)
-
-    candidatos_grupos = []
-    ids_topics = set()
-
-    for cluster_id, destino, grupo in grupos:
-
-        candidatos = obtener_candidatos_topics(
-            grupo["embedding"].tolist(),
-            topics_existentes
-        )
-
-        candidatos_grupos.append(candidatos)
-
-        ids_topics.update(
-            topic_id
-            for opciones in candidatos
-            for topic_id, _ in opciones
-        )
-
-    referencias = get_referencias_topics(
-        ids_topics,
-        topics_existentes
-    )
-
-    asignaciones = []
-
-    for (cluster_id, destino, grupo), candidatos in zip(
-        grupos,
-        candidatos_grupos
-    ):
-
-        aceptados = []
-
-        for tweet, opciones in zip(
-            grupo.itertuples(index=False),
-            candidatos
-        ):
-
-            resultado = seleccionar_topic_preciso(
-                tweet.embedding,
-                opciones,
-                referencias
-            )
-
-            if resultado is None:
-                continue
-
-            if resultado["topic_id"] != destino:
-                continue
-
-            aceptados.append({
-                "tweetid": tweet.tweetid,
-                "topic_id": destino,
-                "similarity": resultado["similarity"]
-            })
-
-        apoyo = len(aceptados) / len(grupo)
-
-        if apoyo >= APOYO_MINIMO_FUSION:
-            asignaciones.extend(aceptados)
-        else:
-            print(
-                f"Cluster {cluster_id}: "
-                f"fusión rechazada "
-                f"({len(aceptados)}/{len(grupo)})"
-            )
-
-    return pd.DataFrame(
-        asignaciones,
-        columns=columnas
-    )
-
-def diagnosticar_fusiones(df_clusters, df_comparacion, topics):
-
-    filas = [
-        fila
-        for fila in df_comparacion.itertuples(index=False)
-        if pd.notna(fila.topic_id_similar)
-    ]
-
-    referencias = get_referencias_topics(
-        [int(f.topic_id_similar) for f in filas],
-        topics
-    )
-
-    for fila in filas:
-
-        topic_id = int(fila.topic_id_similar)
-
-        grupo = df_clusters[
-            df_clusters["cluster"] == fila.cluster
-        ]
-
-        refs = referencias.get(topic_id)
-
-        candidatos = list(
-            mejores_topics(
-                grupo["embedding"].tolist(),
-                topics
-            )
-        )
-
-        mismo_topic = 0
-        pasa_umbral = 0
-        pasa_margen = 0
-        pasa_coincidencias = 0
-        pasa_promedio = 0
-        pasa_ambos = 0
-
-        maximos = []
-        promedios = []
-
-        for tweet, (mejor_id, score, margen) in zip(
-            grupo.itertuples(index=False),
-            candidatos
-        ):
-
-            if mejor_id != topic_id:
-                continue
-
-            mismo_topic += 1
-
-            if score < UMBRAL:
-                continue
-
-            pasa_umbral += 1
-
-            if margen < MARGEN_TOPIC:
-                continue
-
-            pasa_margen += 1
-
-            if refs is None or len(refs) < helper.MIN_REFERENCIAS_TOPIC:
-                continue
-
-            vector = normalizar_vectores(
-                [tweet.embedding]
-            )[0]
-
-            similitudes = refs @ vector
-
-            top5 = np.sort(similitudes)[-5:]
-
-            maximos.append(float(top5[-1]))
-            promedios.append(float(np.mean(top5)))
-
-            coincidencias = int(
-                np.sum(similitudes >= helper.UMBRAL_REFERENCIA)
-            )
-
-            cumple_coincidencias = (
-                coincidencias >= helper.MIN_COINCIDENCIAS_REFERENCIA
-            )
-
-            cumple_promedio = (
-                np.mean(top5) >= helper.UMBRAL_PROMEDIO_TOP5
-            )
-
-            if cumple_coincidencias:
-                pasa_coincidencias += 1
-
-            if cumple_promedio:
-                pasa_promedio += 1
-
-            if cumple_coincidencias and cumple_promedio:
-                pasa_ambos += 1
-
-        print("\n" + "=" * 60)
-        print(f"CLUSTER {fila.cluster} -> TOPIC {topic_id}")
-        print("=" * 60)
-
-        print("Tweets del cluster:", len(grupo))
-        print("Referencias disponibles:",
-              0 if refs is None else len(refs))
-
-        print("Mejor tópico correcto:", mismo_topic)
-        print("Superan umbral centroide:", pasa_umbral)
-        print("Superan margen:", pasa_margen)
-        print("Superan coincidencias:", pasa_coincidencias)
-        print("Superan promedio top5:", pasa_promedio)
-        print("Superan ambas condiciones:", pasa_ambos)
-
-        if maximos:
-            print(
-                "Mediana mejor referencia:",
-                round(float(np.median(maximos)), 4)
-            )
-
-            print(
-                "Mediana promedio top5:",
-                round(float(np.median(promedios)), 4)
-            )
-def crear_topic_nuevo(cluster_id, centroide, asignaciones):
-
-    connection = get_db_connection()
-    cursor = connection.cursor(dictionary=True)
-
-    try:
-        timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
-        nombre_temporal = f"NUEVO_CLUSTER_{cluster_id}_{timestamp}"
-
-        insert_topic = """
-            INSERT INTO topics (
-                topic_name,
-                topic_keywords,
-                first_seen,
-                last_seen,
-                total_tweets,
-                active,
-                created_at
-            )
-            VALUES (
-                %s,
-                NULL,
-                NOW(),
-                NOW(),
-                0,
-                1,
-                NOW()
-            )
-        """
-
-        cursor.execute(
-            insert_topic,
-            (nombre_temporal,)
-        )
-
-        nuevo_topic_id = cursor.lastrowid
-
-        insert_embedding = """
-            INSERT INTO topic_embeddings (
-                topic_id,
-                embedding_vector,
-                updated_at
-            )
-            VALUES (
-                %s,
-                %s,
-                NOW()
-            )
-        """
-
-        cursor.execute(
-            insert_embedding,
-            (
-                nuevo_topic_id,
-                json.dumps(centroide)
-            )
-        )
-
-        nuevas = guardar_asignaciones(cursor, asignaciones.assign(topic_id=nuevo_topic_id))
-        if len(nuevas) != asignaciones["tweetid"].nunique():
-            # El centroide de un cluster solo es válido para la muestra que lo formó.
-            connection.rollback()
-            return None
-        connection.commit()
-
-        print(
-            f"Tópico creado: {nombre_temporal} "
-            f"| topic_id: {nuevo_topic_id}"
-        )
-
-        return nuevo_topic_id
-
-    except Exception as error:
-        connection.rollback()
-        print("Error creando el tópico:", error)
-        return None
-
-    finally:
-        cursor.close()
-        connection.close()
-
-def crear_todos_los_topics_nuevos(
-    df_topics_nuevos,
-    centroides_nuevos,
-    df_clusters,
-    df_fusiones=None,
-    simular=False
-):
-
-    centroides_por_cluster = {
-        item["cluster"]: item
-        for item in centroides_nuevos
-    }
-
-    resultados = []
-
-    ids_fusionados = set()
-
-    if df_fusiones is not None and not df_fusiones.empty:
-        ids_fusionados = set(
-            df_fusiones["tweetid"]
-        )
-
-    for fila in df_topics_nuevos.itertuples(index=False):
-
-        cluster_id = int(fila.cluster)
-
-        centroide = centroides_por_cluster.get(
-            cluster_id
-        )
-
-        if centroide is None:
-            continue
-
-        grupo = df_clusters[
-            df_clusters["cluster"] == cluster_id
-        ].copy()
-
-        if len(grupo) < MIN_TWEETS_CLUSTER:
-            continue
-
-        # Evitar crear un tópico si este cluster
-        # ya consiguió una fusión aceptada.
-        if any(
-            tweetid in ids_fusionados
-            for tweetid in grupo["tweetid"]
-        ):
-            print(
-                f"Cluster {cluster_id}: "
-                "ya tiene una fusión aceptada"
-            )
-            continue
-
-        # Obtener catálogo actualizado.
-        topics_actuales = get_topic_embeddings()
-
-        comparacion = comparar_centroides_con_topics(
-            [centroide],
-            topics_actuales
-        )
-
-        if comparacion.empty:
-            continue
-
-        fila_comparacion = comparacion.iloc[0]
-
-        score = fila_comparacion["similarity"]
-
-        if pd.notna(score):
-            score = float(score)
-        else:
-            score = None
-
-        # Si se parece demasiado a un tópico
-        # existente, no crear automáticamente.
-        if (
-            score is not None
-            and score >= UMBRAL_NOVEDAD_CENTROIDE
-        ):
-            print(
-                f"Cluster {cluster_id}: PENDIENTE | "
-                f"Similitud con tópico existente: {score:.4f}"
-            )
-            continue
-
-        # Evaluación adicional con embeddings
-        # de las publicaciones ya existentes.
-        puede_crearse, fraccion = evaluar_novedad_cluster(
-            grupo,
-            topics_actuales
-        )
-
-        if not puede_crearse:
-            print(
-                f"Cluster {cluster_id}: PENDIENTE | "
-                f"Coincidencias existentes: {fraccion}"
-            )
-            continue
-
-        # Calcular similitudes con el centroide
-        # robusto que ya construimos.
-        similitudes = cosine_similarity(
-            np.asarray(
-                grupo["embedding"].tolist(),
-                dtype=np.float32
-            ),
-            np.asarray(
-                [centroide["embedding"]],
-                dtype=np.float32
-            )
-        ).ravel()
-
-        asignaciones = grupo[["tweetid"]].assign(
-            similarity=similitudes
-        )
-
-        if simular:
-            print(
-                f"Cluster {cluster_id}: "
-                f"CANDIDATO A NUEVO TÓPICO | "
-                f"{len(grupo)} tweets"
-            )
-            continue
-
-        topic_id = crear_topic_nuevo(
-            cluster_id,
-            centroide["embedding"],
-            asignaciones
-        )
-
-        if topic_id is not None:
-            resultados.append({
-                "cluster": cluster_id,
-                "topic_id": topic_id,
-                "total_tweets": len(grupo)
-            })
-
-    return resultados
-
-
-def ejecutar_procesamiento(simular=True, dias=VENTANAS_DIAS[0]):
-
-    print("=" * 70)
-    print("NETVORA - PROCESAMIENTO DE TOPICOS")
-    print("=" * 70)
-
-    print(
-        "MODO:",
-        "SIMULACION" if simular else "PRODUCCION"
-    )
-    print(f"Ventana de búsqueda: últimos {dias} días")
-
-    # ==========================================
-    # 1. OBTENER DATOS
-    # ==========================================
-
-    tweets = get_tweet_embedding(dias)
-
-    if not tweets:
-        print("No hay tweets nuevos.")
-        return
-
-    topics = get_topic_embeddings()
-    especiales = get_especial_topics()
-
-    print(f"Tweets disponibles: {len(tweets)}")
-    print(f"Topicos existentes: {len(topics)}")
-
-    # ==========================================
-    # 2. CLASIFICAR CON REFERENCIAS
-    # ==========================================
-
-    asignados, pendientes = clasificar_lote(
-        tweets,
-        topics,
-        especiales
-    )
-
-    print("\nCLASIFICACION")
-    print(f"Tweets asignados: {asignados['tweetid'].nunique()}")
-    print(f"Asociaciones: {len(asignados)}")
-    print(f"Pendientes: {len(pendientes)}")
-
-    if not simular and not asignados.empty:
-
-        ids_especiales = set(especiales.values())
-        for topic_id in sorted(insert_tweets_topic(asignados) - ids_especiales):
-            recalcular_centroide_topic(topic_id)
-
-    if pendientes.empty:
-        print("No hay tweets pendientes.")
-        return
-
-    # ==========================================
-    # 3. DETECTAR CLUSTERS
-    # ==========================================
-
-    clusters = detectar_nuevos_clusters(
-        pendientes
-    )
-
-    if clusters is None or clusters.empty:
-        print("No se detectaron clusters.")
-        return
-
-    # ==========================================
-    # 4. FILTRAR POR CALIDAD
-    # ==========================================
-
-    validos = filtrar_clusters_por_calidad(
-        clusters
-    )
-
-    if validos.empty:
-        print("No existen clusters validos.")
-        return
-
-    print("\nCLUSTERS VALIDOS")
-    print(f"Tweets: {len(validos)}")
-    print(f"Clusters: {validos['cluster'].nunique()}")
-
-    # ==========================================
-    # 5. CALCULAR CENTROIDES ROBUSTOS
-    # ==========================================
-
-    centroides = calcular_centroides_nuevos(
-        validos
-    )
-
-    if not centroides:
-        print("No se calcularon centroides.")
-        return
-
-    # ==========================================
-    # 6. COMPARAR CON TOPICOS EXISTENTES
-    # ==========================================
-
-    topics_actuales = get_topic_embeddings()
-
-    comparacion = comparar_centroides_con_topics(
-        centroides,
-        topics_actuales
-    )
-
-    print("\nCOMPARACION DE TOPICOS")
-    print(comparacion.to_string(index=False))
-
-    # ==========================================
-    # 7. EVALUAR FUSIONES
-    # ==========================================
-
-    fusiones = preparar_clusters_similares(
-        validos,
-        comparacion,
-        topics_actuales
-    )
-
-    print("\nFUSIONES")
-    print(f"Tweets candidatos: {len(fusiones)}")
-
-    if not simular and not fusiones.empty:
-
-        for topic_id in sorted(insert_tweets_topic(fusiones)):
-            recalcular_centroide_topic(topic_id)
-
-    # ==========================================
-    # 8. EVALUAR CREACION DE TOPICOS
-    # ==========================================
-
-    # Evaluar TODOS los clusters validos.
-    # La funcion decide cuales fusionar,
-    # crear o dejar pendientes.
-
-    nuevos = crear_todos_los_topics_nuevos(
-        comparacion.copy(),
-        centroides,
-        validos,
-        df_fusiones=fusiones,
-        simular=simular
-    )
-
-    # ==========================================
-    # 9. RESULTADOS
-    # ==========================================
-
-    print("\n" + "=" * 70)
-    print("PROCESAMIENTO FINALIZADO")
-    print("=" * 70)
-
-    print(f"Tweets analizados: {len(tweets)}")
-    print(f"Asignaciones directas: {len(asignados)}")
-    print(f"Tweets candidatos a fusion: {len(fusiones)}")
-    print(f"Clusters validos: {validos['cluster'].nunique()}")
-
-    if simular:
-        print("SIMULACION: no se modifico MySQL")
-    else:
-        print(f"Topicos creados: {len(nuevos)}")
-        print("PROCESAMIENTO REAL FINALIZADO")
-
-def mostrar_muestras(df, ids_clusters, cantidad=10):
-
-    for cluster_id in ids_clusters:
-
-        grupo = df[
-            df["cluster"] == cluster_id
-        ].drop_duplicates(subset="tweetid")
-
-        if grupo.empty:
-            continue
-
-        print("\n" + "=" * 70)
-        print(f"CLUSTER {cluster_id}")
-        print(f"TOTAL: {len(grupo)}")
-        print("=" * 70)
-
-        muestra = grupo.sample(
-            n=min(cantidad, len(grupo)),
-            random_state=42
-        )
-
-        for i, fila in enumerate(
-            muestra.itertuples(index=False), 1
-        ):
-            print(
-                f"{i}. {str(fila.text)[:350]}"
-            )
-            print("-" * 50)
 
 
 def calcular_centroide_robusto(grupo):
@@ -1495,7 +695,6 @@ def calcular_centroide_robusto(grupo):
     )
 
 
-
 def get_referencias_topics(topic_ids, topics_existentes):
     return helper.cargar_referencias_topics(get_db_connection, topic_ids, topics_existentes)
 
@@ -1554,70 +753,295 @@ def hay_empate(aprobados):
     )
 
 
-def seleccionar_topic_preciso(embedding, candidatos, referencias):
-    aprobados = puntuar_candidatos(embedding, candidatos, referencias)
-    if not aprobados or hay_empate(aprobados):
-        return None
-    return aprobados[0]
+# 2.2-4: aquí estaba el camino UMAP+HDBSCAN (detectar_nuevos_clusters, filtrar_clusters_por_calidad,
+# calcular_centroides_nuevos, comparar_centroides_con_topics, preparar_clusters_similares,
+# diagnosticar_fusiones, crear_todos_los_topics_nuevos, evaluar_novedad_cluster, mostrar_muestras,
+# mejores_topics, seleccionar_topic_preciso y classify_tweets). Lo reemplaza nuevas_noticias.procesar_ventana.
 
 
+# ---------------------------------------------------------------------------
+# Escritura (solo con DRY_RUN=0)
+# ---------------------------------------------------------------------------
+def crear_topic_nuevo(nombre, centroide, asignaciones):
+    """Crea el tópico (nombre provisional hasta el 2.4), su centroide y sus asignaciones en una transacción."""
 
-def evaluar_novedad_cluster(grupo, topics_existentes):
+    connection = get_db_connection()
+    cursor = connection.cursor(dictionary=True)
 
-    if not topics_existentes:
-        return True, 0.0
+    try:
+        cursor.execute(
+            """
+            INSERT INTO topics (topic_name, topic_keywords, first_seen, last_seen, total_tweets, active, created_at)
+            VALUES (%s, NULL, NOW(), NOW(), 0, 1, NOW())
+            """,
+            (nombre,)
+        )
+        nuevo_topic_id = cursor.lastrowid
 
-    candidatos = obtener_candidatos_topics(
-        grupo["embedding"].tolist(),
-        topics_existentes
-    )
-
-    ids_topics = {
-        topic_id
-        for opciones in candidatos
-        for topic_id, _ in opciones
-    }
-
-    referencias = get_referencias_topics(
-        ids_topics,
-        topics_existentes
-    )
-
-    # Si faltan referencias de un tópico candidato,
-    # no podemos descartar una posible coincidencia.
-    for topic_id in ids_topics:
-
-        refs = referencias.get(topic_id)
-
-        if refs is None or len(refs) < helper.MIN_REFERENCIAS_TOPIC:
-            return False, None
-
-    coincidencias = 0
-
-    for tweet, opciones in zip(
-        grupo.itertuples(index=False),
-        candidatos
-    ):
-
-        resultado = seleccionar_topic_preciso(
-            tweet.embedding,
-            opciones,
-            referencias
+        cursor.execute(
+            "INSERT INTO topic_embeddings (topic_id, embedding_vector, updated_at) VALUES (%s, %s, NOW())",
+            (nuevo_topic_id, json.dumps(np.asarray(centroide, dtype=float).tolist()))
         )
 
-        if resultado is not None:
-            coincidencias += 1
+        nuevas = guardar_asignaciones(cursor, asignaciones.assign(topic_id=nuevo_topic_id))
+        if len(nuevas) != asignaciones["tweetid"].nunique():
+            # El centroide de un grupo solo es válido para la muestra que lo formó.
+            connection.rollback()
+            print(f"Tópico NO creado (tweets ya asignados): {nombre}")
+            return None
+        connection.commit()
 
-    fraccion = coincidencias / len(grupo)
+        print(f"Tópico creado: {nuevo_topic_id} | {nombre}")
+        return nuevo_topic_id
 
-    puede_crearse = (
-        fraccion < MAX_FRACCION_COINCIDENCIAS_EXISTENTES
-    )
+    except Exception as error:
+        connection.rollback()
+        print("Error creando el tópico:", error)
+        return None
 
-    return puede_crearse, fraccion
+    finally:
+        cursor.close()
+        connection.close()
+
+
+def reabrir_topic(topic_id, centroide, asignaciones):
+    """Reactiva un tópico, guarda su centroide v2 (calculado en memoria) y le asigna los tweets del grupo."""
+    connection = get_db_connection()
+    cursor = connection.cursor(dictionary=True)
+    try:
+        cursor.execute("UPDATE topics SET active = 1 WHERE topic_id = %s AND active = 0", (int(topic_id),))
+        if cursor.rowcount != 1:
+            connection.rollback()
+            print(f"Tópico {topic_id}: no se reabrió (ya estaba activo o no existe)")
+            return False
+        cursor.execute(
+            """
+            INSERT INTO topic_embeddings (topic_id, embedding_vector, updated_at) VALUES (%s, %s, NOW())
+            ON DUPLICATE KEY UPDATE embedding_vector = VALUES(embedding_vector), updated_at = NOW()
+            """,
+            (int(topic_id), json.dumps(np.asarray(centroide, dtype=float).tolist()))
+        )
+        guardar_asignaciones(cursor, asignaciones.assign(topic_id=int(topic_id)))
+        connection.commit()
+        print(f"Tópico reabierto: {topic_id}")
+        return True
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        cursor.close()
+        connection.close()
+
+
+def desactivar_topics(topic_ids):
+    """Ciclo de vida: active = 0 (nunca a los especiales)."""
+    ids = sorted({int(t) for t in topic_ids})
+    if not ids:
+        return 0
+    connection = get_db_connection()
+    cursor = connection.cursor()
+    try:
+        marcas = ",".join(["%s"] * len(ids))
+        especiales = ",".join(["%s"] * len(TOPICS_ESPECIALES))
+        cursor.execute(
+            f"UPDATE topics SET active = 0 WHERE topic_id IN ({marcas}) AND active = 1 "
+            f"AND topic_name NOT IN ({especiales})",
+            (*ids, *TOPICS_ESPECIALES)
+        )
+        n = cursor.rowcount
+        connection.commit()
+        return n
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        cursor.close()
+        connection.close()
+
+
+# ---------------------------------------------------------------------------
+# Flujo principal
+# ---------------------------------------------------------------------------
+def _log(dry_run, texto):
+    print(("[DRY_RUN] " if dry_run else "") + texto)
+
+
+def ejecutar_procesamiento(dry_run=DRY_RUN, ahora=None):
+    import nuevas_noticias as nn
+
+    inicio = time.time()
+    ahora = ahora or leer_ahora()
+    ahora_ts = pd.Timestamp(ahora)
+    resumen = {"tweets": 0, "especiales": 0, "formato": 0, "clasificados": 0, "pendientes": 0,
+               "con_contenido": 0, "grupos": 0, "tweets_en_grupos": 0, "asignados": 0, "reabiertos": 0,
+               "nuevos": 0, "desactivados": 0, "centroides": 0}
+
+    print("=" * 70)
+    print("NETVORA - PROCESAMIENTO DE TOPICOS")
+    print("=" * 70)
+    print("MODO:", "DRY_RUN (no escribe en MySQL)" if dry_run else "PRODUCCION")
+    print(f"Ahora: {ahora_ts:%Y-%m-%d %H:%M} (hora de Tweets.created) | ventana: {HORAS_PROCESO} h")
+
+    # ==========================================
+    # 1. DATOS
+    # ==========================================
+    marca = lambda etapa: print(f"[{time.time() - inicio:6.1f} s] {etapa}")
+    tweets = get_tweet_embedding(HORAS_PROCESO / 24, ahora)
+    marca("tweets leídos")
+    especiales = get_especial_topics()
+    ids_especiales = set(especiales.values())
+    id_formato = especiales.get("__FORMATO__")
+    estado = nn.leer_ultimo_tweet(ahora)                      # activos: (primer tweet, último <= ahora)
+    marca("último tweet de los tópicos activos leído")
+    futuros = {t for t, (primero, _) in estado.items() if primero is not None and primero > ahora_ts}
+    topics = [t for t in get_topic_embeddings() if int(t["topic_id"]) not in futuros]
+    nombres = {int(t["topic_id"]): t["topic_name"] for t in topics}
+    nombres.update({v: k for k, v in especiales.items()})
+    resumen["tweets"] = len(tweets)
+    print(f"Tweets sin tópico en la ventana: {len(tweets)} | tópicos activos: {len(topics)}"
+          + (f" (ignorados {len(futuros)} creados después de AHORA)" if futuros else ""))
+
+    # ==========================================
+    # 2. ESPECIALES, FORMATO Y CLASIFICACION
+    # ==========================================
+    asignados, pendientes = clasificar_lote(tweets, topics, especiales)
+    marca("clasificación")
+    creado ={t["tweetid"]: pd.Timestamp(t["created"]) for t in tweets}
+    principales = asignados.drop_duplicates("tweetid")      # la primera fila de cada tweet es la principal
+    resumen["formato"] = int((principales["topic_id"] == id_formato).sum())
+    resumen["especiales"] = int(principales["topic_id"].isin(ids_especiales).sum()) - resumen["formato"]
+    resumen["clasificados"] = len(principales) - resumen["especiales"] - resumen["formato"]
+
+    recibieron = set(principales["topic_id"].astype(int)) - ids_especiales   # para recalcular centroides
+    ultimo_en_corrida = {}                                                   # topic_id -> último tweet asignado
+    for fila in asignados.itertuples(index=False):
+        t, c = int(fila.topic_id), creado[fila.tweetid]
+        ultimo_en_corrida[t] = max(ultimo_en_corrida.get(t, c), c)
+
+    if dry_run:
+        for topic_id, n in asignados.groupby("topic_id")["tweetid"].nunique().sort_values(ascending=False).items():
+            _log(True, f"INSERT topic_tweets: {n} tweets -> tópico {topic_id} «{str(nombres.get(topic_id, '?'))[:60]}»")
+    elif not asignados.empty:
+        recibieron = insert_tweets_topic(asignados) - ids_especiales
+
+    # ==========================================
+    # 3. GRUPOS DE NOTICIAS NUEVAS
+    # ==========================================
+    df = pendientes.copy()
+    resumen["pendientes"] = len(df)
+    if not df.empty:
+        df["created"] = pd.to_datetime(df["created"])
+        df = nn.con_contenido(df)
+    resumen["con_contenido"] = len(df)
+
+    activos = {
+        int(t["topic_id"]): {
+            "nombre": t["topic_name"],
+            "centroide": normalizar_vectores([t["embedding"]])[0].astype(np.float64),
+            "ultimo": estado.get(int(t["topic_id"]), (None, None))[1],
+            "origen": "previo", "refs": None, "ejemplos": [],
+        }
+        for t in topics
+    }
+    cerrados = nn.leer_reabribles(ahora)
+    marca("inactivos reabribles leídos")
+    grupos = []
+    if len(df):
+        grupos, _ = nn.procesar_ventana(df, np.arange(len(df)), activos, cerrados, ahora_ts, nn.CONFIG_PRODUCCION)
+    marca("grupos")
+    resumen["grupos"] = len(grupos)
+    resumen["tweets_en_grupos"] = sum(len(g["filas"]) for g in grupos)
+    print(f"\nGRUPOS: {len(grupos)} válidos con {resumen['tweets_en_grupos']} tweets "
+          f"(de {len(df)} pendientes con contenido) | inactivos reabribles: {len(cerrados)}")
+
+    # ==========================================
+    # 4. ASIGNAR / REABRIR / CREAR
+    # ==========================================
+    ids_reales = {}          # id negativo (nuevo en esta corrida) -> topic_id real
+    for k, g in enumerate(grupos, 1):
+        filas = df.iloc[g["filas"]]
+        asign = pd.DataFrame({"tweetid": filas["tweetid"].to_numpy(), "similarity": g["similitudes"]})
+        medios = filas["medio"].map(nn.medio_canonico).nunique()
+        tid = ids_reales.get(g["topic_id"], g["topic_id"])
+        nombre = activos[g["topic_id"]]["nombre"]
+        cab = f"grupo {k}: {len(filas)} tweets, {medios} medios, sim {g['similitud']:.2f}"
+        t_max = filas["created"].max()
+
+        if g["destino"] == "existente":
+            resumen["asignados"] += 1
+            _log(dry_run, f"{cab} -> INSERT topic_tweets en tópico {tid} «{str(nombre)[:60]}»")
+            if not dry_run and tid > 0:
+                insert_tweets_topic(asign.assign(topic_id=tid))
+            if tid > 0:
+                recibieron.add(tid)
+        elif g["destino"] == "reabrir":
+            resumen["reabiertos"] += 1
+            _log(dry_run, f"{cab} -> UPDATE topics SET active = 1 (reabrir {tid} «{str(nombre)[:60]}») "
+                          f"+ centroide + INSERT topic_tweets")
+            if not dry_run:
+                reabrir_topic(tid, activos[tid]["centroide"], asign)
+            recibieron.add(tid)
+        else:
+            resumen["nuevos"] += 1
+            _log(dry_run, f"{cab} -> INSERT topics «{nombre}» + topic_embeddings + {len(filas)} topic_tweets")
+            if not dry_run:
+                real = crear_topic_nuevo(nombre, g["centroide"], asign)
+                if real is not None:
+                    ids_reales[g["topic_id"]] = real
+            for r in filas.iloc[np.argsort(-g["similitudes"])[:3]].itertuples():
+                print(f"      · m{r.medio} | {' '.join(str(r.text).split())[:110]}")
+        if tid > 0:
+            ultimo_en_corrida[tid] = max(ultimo_en_corrida.get(tid, t_max), t_max)
+
+    # ==========================================
+    # 5. CICLO DE VIDA
+    # ==========================================
+    limite = ahora_ts - timedelta(hours=nn.HORAS_VIDA)
+    apagar = []
+    for topic_id, (primero, ultimo) in estado.items():
+        if topic_id in futuros:
+            continue
+        ultimo = max([x for x in (ultimo, ultimo_en_corrida.get(topic_id)) if x is not None], default=None)
+        if ultimo is None or ultimo < limite:
+            apagar.append((topic_id, ultimo))
+    resumen["desactivados"] = len(apagar)
+    print(f"\nCICLO DE VIDA: {len(apagar)} de {len(estado) - len(futuros)} tópicos activos sin tweets desde "
+          f"{limite:%Y-%m-%d %H:%M}")
+    for topic_id, ultimo in sorted(apagar, key=lambda x: (x[1] is not None, x[1])):
+        _log(dry_run, f"UPDATE topics SET active = 0: {topic_id} «{str(nombres.get(topic_id, '?'))[:60]}» "
+                      f"(último tweet {'—' if ultimo is None else f'{ultimo:%Y-%m-%d %H:%M}'})")
+    if not dry_run:
+        desactivar_topics([t for t, _ in apagar])
+
+    # ==========================================
+    # 6. CENTROIDES
+    # ==========================================
+    recalcular = sorted(t for t in recibieron - {t for t, _ in apagar} - ids_especiales if t > 0)
+    resumen["centroides"] = len(recalcular)
+    if dry_run:
+        _log(True, f"Se recalcularían los centroides de {len(recalcular)} tópicos: {recalcular}")
+    else:
+        for topic_id in recalcular:
+            recalcular_centroide_topic(topic_id)
+
+    # ==========================================
+    # 7. RESUMEN
+    # ==========================================
+    resumen["segundos"] = round(time.time() - inicio, 1)
+    print("\n" + "=" * 70)
+    print("RESUMEN" + (" (DRY_RUN: no se modificó MySQL)" if dry_run else ""))
+    print("=" * 70)
+    print(f"Tweets en la ventana: {resumen['tweets']} | especiales: {resumen['especiales']} | "
+          f"formato: {resumen['formato']} | clasificados: {resumen['clasificados']} | "
+          f"pendientes: {resumen['pendientes']} (con contenido: {resumen['con_contenido']})")
+    print(f"Grupos: {resumen['grupos']} ({resumen['tweets_en_grupos']} tweets) | asignados: {resumen['asignados']} | "
+          f"reabiertos: {resumen['reabiertos']} | nuevos: {resumen['nuevos']} | "
+          f"desactivados: {resumen['desactivados']} | centroides: {resumen['centroides']} | "
+          f"tiempo total: {resumen['segundos']} s")
+    return resumen
+
 
 if __name__ == "__main__":
     if len(sys.argv) > 1:
-        raise SystemExit("Ejecuta main.py sin argumentos.")
-    for dias in VENTANAS_DIAS:
-        ejecutar_procesamiento(simular=False, dias=dias)
+        raise SystemExit("Ejecuta main.py sin argumentos (usa las variables DRY_RUN y AHORA).")
+    ejecutar_procesamiento()

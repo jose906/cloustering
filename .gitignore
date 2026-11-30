@@ -1,2 +1,25 @@
+# sistema y editor
 .DS_Store
 __pycache__/
+*.pyc
+.vscode/
+
+# credenciales y configuración local
+.env
+.claude/settings.local.json
+
+*.log
+
+# datos (nunca al repo): CSV, respaldos, cachés, media v1
+datos/
+*.csv
+respaldo_*.json
+media_embeddings_v*.json
+pendientes_simulacion.json
+
+# salidas de herramientas (si se ejecutan fuera de datos/)
+grupos_*.md
+muestra_*.md
+topicos_para_revisar.md
+simulacion_*.txt
+validacion_*.txt
