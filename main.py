@@ -75,7 +75,7 @@ def _cargar_env(ruta=os.path.join(os.path.dirname(os.path.abspath(__file__)), ".
 
 _cargar_env()
 
-"""
+
 DB_CONFIG = {
     "user": os.getenv("DB_USER"),
     "password": os.getenv("DB_PASS"),
@@ -84,16 +84,8 @@ DB_CONFIG = {
     "unix_socket": os.getenv("INSTANCE_CONNECTION_NAME") and f"/cloudsql/{os.getenv('INSTANCE_CONNECTION_NAME')}",  # Cloud Run
     "connection_timeout": 10,
     "charset": "utf8mb4",
-}"""
-DB_CONFIG = {
-    
-    "host": "34.69.57.221",
-    "user": "admin",
-    "password": "Admin123!",
-    "database": "Analisis",
-    "port": "3306",
-    
 }
+
 _POOL = None
 
 
