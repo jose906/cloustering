@@ -86,7 +86,11 @@ def _config_db():
     return {**base, "unix_socket": f"/cloudsql/{os.getenv('INSTANCE_CONNECTION_NAME')}"}
 
 
+
+
 DB_CONFIG = _config_db()
+
+
 
 _POOL = None
 

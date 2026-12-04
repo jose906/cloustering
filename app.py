@@ -2,6 +2,7 @@ import os
 from flask import Flask, jsonify, request
 from embbedings import insert_embeddings,LOTE
 import main
+import nombres
 import time
 app = Flask(__name__)
 
@@ -16,6 +17,12 @@ TIEMPO_MAX_CLASIFICAR = 25     # segundos, como /embeddings (lejos del timeout d
 main.REFERENCIAS_TTL = 600     # caché de referencias por instancia: 10 min
 
 
+
+
+def leer_dry_run():
+    """DRY_RUN del servicio (si no está: simular). ?dry_run=1 fuerza la simulación; nunca la desactiva."""
+    return (os.getenv("DRY_RUN", "1").strip().lower() not in ("0", "false", "no")
+            or request.args.get("dry_run") == "1")
 
 
 @app.route("/")
@@ -40,11 +47,17 @@ def embeddings():
 
 @app.route("/clasificar", methods=["GET", "POST"])
 def clasificar():
-    # DRY_RUN del servicio (si no está: simular). ?dry_run=1 fuerza la simulación; nunca la desactiva.
-    dry_run = 0
+    dry_run = leer_dry_run()
     r = main.clasificar_pendientes(HORAS_CLASIFICAR, dry_run, lote=LOTE_CLASIFICAR,
                                    tiempo_max=TIEMPO_MAX_CLASIFICAR)
     return jsonify({**r["conteos"], "dry_run": dry_run}), 200
+
+
+@app.route("/nombrar", methods=["GET", "POST"])
+def nombrar():
+    dry_run = leer_dry_run()
+    r = nombres.nombrar_pendientes(dry_run, main.get_db_connection)
+    return jsonify({**r, "dry_run": dry_run}), 200
 
 
 if __name__ == "__main__":
