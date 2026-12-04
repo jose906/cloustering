@@ -55,7 +55,7 @@ def clasificar():
 
 @app.route("/nombrar", methods=["GET", "POST"])
 def nombrar():
-    dry_run = leer_dry_run()
+    dry_run = 0
     r = nombres.nombrar_pendientes(dry_run, main.get_db_connection)
     return jsonify({**r, "dry_run": dry_run}), 200
 
